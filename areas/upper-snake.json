@@ -1,0 +1,49 @@
+{
+ "id": "upper-snake",
+ "name": "Upper Snake River and southeast Idaho",
+ "bounds": {
+  "minLat": 42.0,
+  "maxLat": 44.95,
+  "minLon": -113.4,
+  "maxLon": -110.2
+ },
+ "states": [
+  "ID",
+  "WY"
+ ],
+ "gone": [
+  "13504800:"
+ ],
+ "capacityHints": {
+  "jackson": 847000,
+  "palisades": 1200000,
+  "grassy": 15200,
+  "henrys": 90400,
+  "island park": 135205,
+  "ririe": 80541,
+  "american falls": 1672590,
+  "blackfoot": 413000,
+  "walcott": 95200,
+  "minidoka": 95200
+ },
+ "gauges": [
+  {"id": "13022500", "name": "Snake R. above Palisades Res.", "river": "Snake River", "lat": 43.196, "lon": -111.044},
+  {"id": "13032500", "name": "Snake R. near Irwin", "river": "Snake River", "lat": 43.351, "lon": -111.219},
+  {"id": "13037500", "name": "Snake R. near Heise", "river": "Snake River", "lat": 43.613, "lon": -111.66},
+  {"id": "13038500", "name": "Snake R. at Lorenzo", "river": "Snake River", "lat": 43.735, "lon": -111.878},
+  {"id": "13057000", "name": "Snake R. near Menan", "river": "Snake River", "lat": 43.753, "lon": -111.979},
+  {"id": "13057155", "name": "Snake R. above Eagle Rock", "river": "Snake River", "lat": 43.605, "lon": -112.059},
+  {"id": "13060000", "name": "Snake R. near Shelley", "river": "Snake River", "lat": 43.413, "lon": -112.135},
+  {"id": "13062500", "name": "Snake R. at Blackfoot", "river": "Snake River", "lat": 43.198, "lon": -112.369},
+  {"id": "13069500", "name": "Snake R. near Blackfoot", "river": "Snake River", "lat": 43.125, "lon": -112.519},
+  {"id": "13077000", "name": "Snake R. at Neeley", "river": "Snake River", "lat": 42.768, "lon": -112.879},
+  {"id": "13042500", "name": "Henrys Fork near Island Park", "river": "Henrys Fork", "lat": 44.417, "lon": -111.395},
+  {"id": "13046000", "name": "Henrys Fork near Ashton", "river": "Henrys Fork", "lat": 44.07, "lon": -111.511},
+  {"id": "13050500", "name": "Henrys Fork near St. Anthony", "river": "Henrys Fork", "lat": 43.967, "lon": -111.672},
+  {"id": "13056500", "name": "Henrys Fork near Rexburg", "river": "Henrys Fork", "lat": 43.826, "lon": -111.905},
+  {"id": "13063000", "name": "Blackfoot R. above reservoir", "river": "Blackfoot River", "lat": 42.815, "lon": -111.507},
+  {"id": "13068500", "name": "Blackfoot R. near Blackfoot", "river": "Blackfoot River", "lat": 43.131, "lon": -112.477},
+  {"id": "13073000", "name": "Portneuf R. at Topaz", "river": "Portneuf River", "lat": 42.625, "lon": -112.088},
+  {"id": "13075500", "name": "Portneuf R. at Pocatello", "river": "Portneuf River", "lat": 42.872, "lon": -112.468}
+ ]
+}
