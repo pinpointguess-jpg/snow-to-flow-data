@@ -44,6 +44,10 @@ USGS = os.environ.get("USGS_BASE", "https://api.waterdata.usgs.gov/ogcapi/v1/col
 AWDB = os.environ.get("AWDB_BASE", "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/")
 NLDI = os.environ.get("NLDI_BASE", "https://api.water.usgs.gov/nldi/linked-data/")
 WBD = os.environ.get("WBD_BASE", "https://hydro.nationalmap.gov/arcgis/rest/services/wbd/MapServer/2/query")
+CDEC = os.environ.get("CDEC_BASE", "https://cdec.water.ca.gov/dynamicapp/req/JSONDataServlet")
+CDEC_LIST = os.environ.get("CDEC_LIST_BASE", "https://ferix.water.ca.gov/arcgis/rest/services/Misc/TestCDEC/MapServer/0/query")
+DWR = os.environ.get("DWR_BASE", "https://dwr.state.co.us/Rest/GET/api/v2/")
+CALIFORNIA = pathlib.Path(os.environ.get("CALIFORNIA_LIST", ROOT / "states" / "california.json"))
 AGENT = "SnowToFlow-helper/1.0"
 RETRY_WAIT = float(os.environ.get("RETRY_WAIT", "4"))
 
@@ -248,6 +252,153 @@ def awdb_monthly_storage(triplets, first, last):
         if pts: out[st["stationTriplet"]] = pts
     return out
 
+# ---------------------------------------------------------------- California (Department of Water Resources, CDEC)
+
+SNOW_CA = {"swe": (82, 3), "depth": (18,), "precip": (2,)}      # 82 is snow water after the state's corrections, 3 is as measured
+SENSIBLE = {"swe": 200, "depth": 600, "precip": 300, "storage": 1e8}
+CA_HOURS = 8                # its clock is Pacific standard time
+
+def cdec(ids, sensors, length, first, last):
+    """{station: {sensor: [(day, hour, value)]}}. -9999 means no reading."""
+    q = urllib.parse.urlencode({"Stations": ",".join(ids), "SensorNums": ",".join(map(str, sensors)), "dur_code": length,
+                                "Start": ymd(first), "End": ymd(last)}, safe=",")
+    out = {}
+    for x in get_json(f"{CDEC}?{q}", tries=3):
+        m, v = re.match(r"(\d{4})-(\d\d?)-(\d\d?) (\d\d?):", x.get("date") or ""), number(x.get("value"))
+        if not m or v is None or v <= -9990: continue
+        y, mo, d, h = map(int, m.groups())
+        out.setdefault(x["stationId"], {}).setdefault(x["SENSOR_NUM"], []).append((day_index(dt.date(y, mo, d)), h, v))
+    return out
+
+def sensible(metric, points):
+    """Leaves out impossible readings and one-day spikes. These sensors get less checking than SNOTEL's."""
+    p = {d: max(v, 0) for d, v in points.items() if -2 <= v <= SENSIBLE[metric] and (metric != "storage" or v > 0)}
+    jump = {"swe": 8, "depth": 40, "precip": 15, "storage": 0}[metric]
+    bad = []
+    for d, v in p.items():
+        a, b = p.get(d - 1), p.get(d + 1)
+        if a is None or b is None: continue
+        limit = max(jump, .25 * max(a, b)) if metric == "storage" else jump
+        if min(abs(v - a), abs(v - b)) > limit and abs(a - b) < limit / 2 and (v - a) * (v - b) > 0: bad.append(d)
+    return {d: v for d, v in p.items() if d not in bad}
+
+def middle(l):
+    l = sorted(l); n = len(l)
+    return None if not n else l[n // 2] if n % 2 else (l[n // 2 - 1] + l[n // 2]) / 2
+
+def cdec_snow_daily(ids, first, last):
+    """{station: {measure: {day: value as the day ends}}}, to match SNOTEL.
+    Its snow numbers are read as the day begins, so they belong to the day before. Precipitation is read as the day ends."""
+    got, out = cdec(ids, [82, 3, 18, 2], "D", first, last + 1), {}
+    for id, sensors in got.items():
+        days = {n: {d: v for d, _, v in l} for n, l in sensors.items()}
+        fixed, raw = days.get(82, {}), days.get(3, {})
+        both = sorted(set(fixed) & set(raw))[-60:]
+        off = middle([fixed[d] - raw[d] for d in both]) or 0
+        swe = {**{d: v + off for d, v in raw.items()}, **fixed}
+        out[id] = {m: sensible(m, {d - back: v for d, v in p.items() if first <= d - back <= last})
+                   for m, p, back in (("swe", swe, 1), ("depth", days.get(18, {}), 1), ("precip", days.get(2, {}), 0))}
+    return out
+
+def cdec_storage(ids, first, last):
+    """{station: {day: acre-feet as the day ends}}"""
+    return {id: sensible("storage", {d: v for d, _, v in s.get(15, [])}) for id, s in cdec(ids, [15], "D", first, last).items()}
+
+def cdec_snow_hourly(ids, first, last):
+    """{station: {measure: {seconds since 1970: value}}}, as measured."""
+    out = {}
+    for id, sensors in cdec(ids, [3, 18, 2], "H", day_of(first) - 1, day_of(last) + 1).items():
+        for n, m in ((3, "swe"), (18, "depth"), (2, "precip")):
+            p = {d * 86400 + (h + CA_HOURS) * 3600: v for d, h, v in sensors.get(n, []) if -2 <= v <= SENSIBLE[m]}
+            out.setdefault(id, {})[m] = {t: max(v, 0) for t, v in p.items() if first <= t <= last}
+    return out
+
+def line_up(hourly, daily, before):
+    """The state corrects its daily numbers but not the hourly ones, so move the hourly ones to match.
+    Uses midnights both have; failing that, hours already published."""
+    ends = [daily[d] - v for t, v in hourly.items() if (t - CA_HOURS * 3600) % 86400 == 0
+            for d in [(t - CA_HOURS * 3600) // 86400 - 1] if d in daily]
+    off = middle(ends)
+    if off is None: off = middle([before[t] - v for t, v in hourly.items() if t in before])
+    if off is None: return {}           # nothing to go by, and a mismatch would look like a huge storm
+    return {t: max(v + off, 0) for t, v in hourly.items()}
+
+STEP = {"swe": (2, .4), "depth": (12, 3), "precip": (2, .4)}        # inches, and inches an hour
+
+def steady(metric, hourly, daily):
+    """Leaves out hourly readings no storm could explain: too big a jump from the last good one, for the hours between."""
+    if not hourly: return hourly
+    near, rate = STEP[metric]
+    d = max(daily, default=0)
+    at, start = (d + 1) * 86400 + CA_HOURS * 3600, daily.get(d)
+    if start is None or at < min(hourly) - 4 * 86400: at, start = min(hourly), middle(hourly.values())
+    out = {}
+    def walk(times):
+        when, last = at, start
+        for t in times:
+            if abs(hourly[t] - last) <= near + rate * min(abs(t - when) / 3600, 10): out[t] = last = hourly[t]; when = t
+    walk(sorted(t for t in hourly if t >= at))
+    walk(sorted((t for t in hourly if t < at), reverse=True))
+    return out
+
+# ---------------------------------------------------------------- Colorado (Division of Water Resources)
+
+DWR_ROWS_A_DAY = 480000     # the state allows 600,000 without an account
+DWR_SPARE = 100000          # of those, how many history leaves alone, so the newest readings keep coming all day
+
+class Allowance:
+    """Counts what's been asked of Colorado today, so we stay well inside its limit."""
+    path = OUT / "colorado.json"
+    @classmethod
+    def used(cls, today):
+        r = read(cls.path) or {}
+        return r["rows"] if r.get("day") == today else 0
+    @classmethod
+    def add(cls, today, rows): write(cls.path, encode({"day": today, "rows": cls.used(today) + rows}))
+
+def dwr(path, today, spare=0, **q):
+    if Allowance.used(today) >= DWR_ROWS_A_DAY - spare: raise Slow(429, "Colorado")
+    rows, page = [], 1
+    while page <= 20:
+        got = get_json(f"{DWR}{path}/?" + urllib.parse.urlencode({"format": "json", "pageSize": 50000, "pageIndex": page, **q}, safe=",/"), tries=3)
+        rows += got.get("ResultList") or []
+        if page >= (got.get("PageCount") or 1): break
+        page += 1
+    Allowance.add(today, len(rows))
+    return rows
+
+def us_date(day): return to_date(day).strftime("%m/%d/%Y")
+
+def local_time(s):
+    """These times come with Colorado's offset from UTC, or without one, meaning Mountain time."""
+    try: at = dt.datetime.fromisoformat(re.sub(r"\.\d+", "", s or ""))
+    except ValueError: return None
+    return (at if at.tzinfo else at.replace(tzinfo=ZoneInfo("America/Denver"))).timestamp()
+
+def cfs(x):
+    """A flow, unless the state itself doubts it. Straight off the gauge ("O"), a second flag means ice (which can make
+    a river look ten times too high) or a seasonal shutdown. USGS hides those too. Reviewed ones are fine."""
+    v = number(x.get("measValue", x.get("value")))
+    if v is None or v < 0 or (x.get("flagA") == "O" and x.get("flagB")): return None
+    return v
+
+def dwr_daily(ids, first, last, today, spare=0):
+    """The state's published record: reviewed where that's been done, straight off the gauge since then."""
+    out = {i: {} for i in ids}
+    for x in dwr("surfacewater/surfacewatertsday", today, spare, **{"abbrev": ",".join(ids), "min-measDate": us_date(first), "max-measDate": us_date(last)}):
+        if x.get("measType") != "Streamflow": continue
+        d, v = parse_day(x.get("measDate")), cfs(x)
+        if d is not None and v is not None and x.get("abbrev") in out: out[x["abbrev"]][d] = v
+    return out
+
+def dwr_hours(ids, first, last, today):
+    """Hourly averages, to fill in after a gap."""
+    out = {i: {} for i in ids}
+    for x in dwr("telemetrystations/telemetrytimeserieshour", today, parameter="DISCHRG", abbrev=",".join(ids), startDate=us_date(day_of(first)), endDate=us_date(day_of(last) + 1)):
+        t, v = local_time(x.get("measDateTime") or x.get("measDate")), cfs(x)
+        if t is not None and v is not None and first <= t <= last and x.get("abbrev") in out: out[x["abbrev"]][round(t / 900) * 900] = v
+    return out
+
 # ---------------------------------------------------------------- normals
 
 def normals(points, current_wy, window=3, min_samples=5):
@@ -337,7 +488,7 @@ STATE_WORDS = {"IDAHO", "UTAH", "NEVADA", "OREGON", "WASH", "WYO", "COLO", "CALI
 
 MADE = re.compile(r"\b(bypass|diversions?|spillback|spillway|floodway|canals?|ditch|drains?|lateral|tunnel|wasteway|flume|"
                   r"power ?plant|powerhouse|penstock|pipeline|aqueduct|conduit|return flow|total flow of)\b", re.I)
-LIST_VERSION = 2            # raise this to have station lists looked up again right away
+LIST_VERSION = 4            # raise this to have station lists looked up again right away
 
 def gauge_name(raw):
     """"SNAKE R NR HEISE, ID" → ("Snake River near Heise", "Snake River")"""
@@ -393,6 +544,99 @@ def lake_site(s, hints={}):
             "location": {"lat": s["latitude"], "lon": s["longitude"]}, "sourceID": s["stationTriplet"], "provider": "awdb",
             **({"capacityAF": cap} if cap else {})}
 
+# Full storage for California's bigger lakes (acre-feet) and the names people know them by.
+CA_LAKES = {"SHA": ("Shasta Lake", 4552000), "ORO": ("Lake Oroville", 3424753), "CLE": ("Trinity Lake", 2448000), "FOL": ("Folsom Lake", 977000),
+            "NML": ("New Melones Lake", 2420000), "SNL": ("San Luis Reservoir", 2041000), "DNP": ("Don Pedro Reservoir", 2030000),
+            "BER": ("Lake Berryessa", 1602000), "EXC": ("Lake McClure", 1024600), "PNF": ("Pine Flat Lake", 1000000),
+            "BUL": ("New Bullards Bar Reservoir", 966103), "DMV": ("Diamond Valley Lake", 810000), "ISB": ("Lake Isabella", 568000),
+            "MIL": ("Millerton Lake", 520500), "CMN": ("Camanche Reservoir", 417120), "WRS": ("Lake Sonoma", 381000), "NAC": ("Lake Nacimiento", 377900),
+            "HTH": ("Hetch Hetchy Reservoir", 360360), "CAS": ("Castaic Lake", 325000), "NHG": ("New Hogan Lake", 317100), "INV": ("Indian Valley Reservoir", 300600),
+            "ALM": ("Lake Almanor", None), "WHI": ("Whiskeytown Lake", 241100), "PAR": ("Pardee Reservoir", None), "TRM": ("Lake Kaweah", 185600),
+            "SCC": ("Lake Success", None), "COY": ("Lake Mendocino", None), "BLB": ("Black Butte Lake", None), "CCH": ("Cachuma Lake", None),
+            "PYM": ("Pyramid Lake", 171200), "PRR": ("Lake Perris", 131500),
+            "CFW": ("Camp Far West Reservoir", None), "CLA": ("Clear Lake", None), "BCL": ("Bucks Lake", None), "MCO": ("Lake McCloud", None),
+            "MCS": ("Lake McSwain", None), "HHL": ("Hell Hole Reservoir", None), "ICH": ("Ice House Reservoir", None), "UNV": ("Union Valley Reservoir", None),
+            "FMD": ("French Meadows Reservoir", None), "ONF": ("O'Neill Forebay", None), "TAE": ("Lake Thomas A. Edison", None), "ENG": ("Englebright Lake", None),
+            "SPG": ("Lake Spaulding", None), "LKF": ("Lake Fordyce", None), "RLL": ("Rollins Reservoir", None), "ENR": ("Lake Eleanor", None)}
+NOT_LAKES = {"SWV", "TMT", "BWS", "LUS", "SLF"}     # statewide and combined totals, and shares of a lake that's already there
+
+def california_list():
+    """Every California station with a snow or storage sensor. Kept in states/california.json once it's been downloaded."""
+    have = read(CALIFORNIA)
+    if have: return have["stations"]
+    rows, start = [], 0
+    while start < 20000:
+        q = {"where": "1=1", "outFields": "STA,Station_Name,Latitude,Longitude,Elevation,Sensors", "returnGeometry": "false",
+             "orderByFields": "OBJECTID", "resultOffset": start, "resultRecordCount": 1000, "f": "json"}
+        got = get_json(f"{CDEC_LIST}?{urllib.parse.urlencode(q)}", tries=3)
+        if got.get("error"): raise ValueError(f"California's station list answered {got['error'].get('message')}")
+        page = [f["attributes"] for f in got.get("features") or []]
+        rows += page; start += len(page)
+        if not page or (len(page) < 1000 and not got.get("exceededTransferLimit")): break
+    out = []
+    for a in rows:
+        has = {int(x) for x in re.findall(r"\d+", a.get("Sensors") or "")}
+        lat, lon = number(a.get("Latitude")), number(a.get("Longitude"))
+        if not has & {3, 82, 18, 15} or lat is None or lon is None: continue
+        out.append({"id": a["STA"].strip(), "name": a["Station_Name"].strip(), "lat": round(lat, 5), "lon": round(-abs(lon), 5),
+                    "ft": number(a.get("Elevation")), "sensors": sorted(has & {2, 3, 15, 18, 82})})
+    if len(out) < 100: raise ValueError(f"California listed only {len(out)} stations")
+    write(CALIFORNIA, json.dumps({"from": "California Department of Water Resources, California Data Exchange Center", "stations": out}, indent=0).encode())
+    return out
+
+def ca_name(raw):
+    n = re.sub(r"\s*\(.*?\)?$", "", raw).strip()
+    n = re.sub(r"\s+(DAM|DAM AND LAKE)$", " RESERVOIR" if not re.search(r"\b(LAKE|RESERVOIR|RES)\b", n.upper()) else "", n.upper())
+    return " ".join(WORDS.get(w, w.capitalize()) if w in ("RES", "LK", "CK", "CR", "MTN", "MT", "R") else w.capitalize() for w in n.split())
+
+def find_california(place, today, near):
+    """{basin: stations}. `near(lat, lon, kind, km)` says whether another agency already covers that spot."""
+    listed, out = california_list(), {}
+    snow = [s for s in listed if {3, 82} & set(s["sensors"])]
+    lakes = [s for s in listed if 15 in s["sensors"] and s["id"] not in NOT_LAKES]
+    # Only ones that are still reporting. Snow sensors go quiet for repairs, so give them a couple of months.
+    alive, full = {}, {}
+    for i in range(0, len(snow), 40):
+        got = cdec([s["id"] for s in snow[i:i + 40]], [82, 3], "D", today - 60, today)
+        for id, x in got.items(): alive[id] = sum(len(l) for l in x.values())
+    for i in range(0, len(lakes), 60):
+        for id, p in cdec_storage([s["id"] for s in lakes[i:i + 60]], today - 60, today).items():
+            if p: full[id] = max(p.values())
+    def add(s, site):
+        b = place(s["lat"], s["lon"])
+        if b: out.setdefault(b, []).append(site)
+    for s in snow:
+        if alive.get(s["id"], 0) < 5 or near(s["lat"], s["lon"], "snotel", 1.5): continue
+        add(s, {"id": "cdec:" + s["id"], "kind": "snotel", "name": ca_name(s["name"]), "location": {"lat": s["lat"], "lon": s["lon"]},
+                "sourceID": s["id"], "provider": "cdec", "dataTimeZone": -CA_HOURS, **({"elevationFt": s["ft"]} if s["ft"] else {})})
+    kept, names = [], set()
+    for s in sorted((s for s in lakes if full.get(s["id"], 0) >= 1000), key=lambda s: -full[s["id"]]):
+        name, cap = CA_LAKES.get(s["id"], (ca_name(s["name"]), None))
+        if name in names or any(km_between((s["lat"], s["lon"]), k) < 1 for k in kept) or near(s["lat"], s["lon"], "reservoir", 3, name): continue
+        kept.append((s["lat"], s["lon"])); names.add(name)
+        add(s, {"id": "cdec-lake:" + s["id"], "kind": "reservoir", "name": name, "location": {"lat": s["lat"], "lon": s["lon"]},
+                "sourceID": s["id"], "provider": "cdec", **({"capacityAF": cap} if cap else {})})
+    return out
+
+NOT_STREAMS = re.compile(r"\b(outflow|inflow|outlet|flume|weir|inlet|station|reservoir|arroyo channel|lsp|water)\b", re.I)
+
+def find_colorado(place, today, near):
+    """{basin: gauges} the state runs itself."""
+    rows, out = dwr("telemetrystations/telemetrystation", today, parameter="DISCHRG", pageSize=5000), {}
+    if len(rows) < 100: raise ValueError(f"Colorado listed only {len(rows)} stations")
+    for x in rows:
+        began, last = parse_day(x.get("stationPorStart")), local_time(x.get("measDateTime"))
+        if x.get("structureType") != "Stream Gage" or x.get("stationStatus") != "Active" or began is None or last is None: continue
+        if began > today - MIN_YEARS * 365 or last < (today - 200) * 86400: continue
+        lat, lon = number(x.get("latitude")), number(x.get("longitude"))
+        if lat is None or lon is None or near(lat, lon, "gauge", .3, x.get("usgsStationId")): continue
+        name, river = gauge_name(re.sub(r"\s*\((?!.*\) \w).*$", "", x["stationName"]).strip().rstrip(","))
+        if MADE.search(river) or NOT_STREAMS.search(river): continue
+        b = place(lat, lon)
+        if b: out.setdefault(b, []).append({"id": "co:" + x["abbrev"], "kind": "gauge", "name": name, "river": river, "sourceID": x["abbrev"],
+                                            "provider": "dwr", "location": {"lat": round(lat, 5), "lon": round(lon, 5)}, "temp": False})
+    return out
+
 def by_name(l): return sorted(l, key=lambda s: s["name"])
 
 def find_fixed(cfg):
@@ -407,7 +651,7 @@ def find_fixed(cfg):
                "sourceID": g["id"], "river": g["river"]} for g in cfg["gauges"]]
     return gauges + by_name(snow + lakes)
 
-def find_basins(basins, today):
+def find_basins(basins, today, shapes, saved, problems):
     """{basin: stations} for a list of 4-digit basins, everything found automatically."""
     out = {b: [] for b in basins}
     snow, lakes = awdb_stations(["*:*:SNTL"], "WTEQ"), awdb_stations(["*:*:BOR"], "RESC")
@@ -431,8 +675,41 @@ def find_basins(basins, today):
                 out[g["huc"][:4]].append({"id": "usgs:" + site, "kind": "gauge", "name": name, "river": river, "sourceID": site,
                                           "location": {"lat": round(g["lat"], 5), "lon": round(g["lon"], 5)},
                                           "temp": site in temp and temp[site]["last"] >= today - 200})
+    # What the states run themselves. If one doesn't answer, keep the stations we had from it.
+    every = [s for l in out.values() for s in l]
+    def near(lat, lon, kind, km, hint=None):
+        first = (hint or "").lower().replace("lake", "").replace("reservoir", "").split()[:1]
+        for s in every:
+            if s["kind"] != kind: continue
+            if kind == "gauge" and hint and s["sourceID"] == hint: return True
+            away = km_between((lat, lon), (s["location"]["lat"], s["location"]["lon"]))
+            if away < km or (kind == "reservoir" and first and away < 30 and first[0] in s["name"].lower()): return True
+        return False
+    place = lambda lat, lon: next((b for b in out if inside(shapes.get(b) or [], lat, lon)), None)
+    for who, find, touches in (("cdec", find_california, CALIFORNIA_BASINS), ("dwr", find_colorado, COLORADO_BASINS)):
+        if not touches & set(out): continue
+        try:
+            if not any(shapes.get(b) for b in touches & set(out)): raise ValueError("no basin outlines yet to place them with")
+            got = find(place, today, near)
+        except Exception as e:
+            problems.append(f"{'California' if who == 'cdec' else 'Colorado'} station list ({e})")
+            got = {b: [s for s in (saved.get(b) or {}).get("stations", []) if s.get("provider") == who] for b in out}
+        for b, l in got.items(): out[b] += l
     order = {"gauge": 0, "snotel": 1, "reservoir": 2}
     return {b: sorted(l, key=lambda s: (order[s["kind"]], s["name"])) for b, l in out.items()}
+
+CALIFORNIA_BASINS = {"1503", "1605", "1606", "1710", "1801", "1802", "1803", "1804", "1805", "1806", "1807", "1808", "1809", "1810"}
+COLORADO_BASINS = {"1018", "1019", "1102", "1104", "1301", "1401", "1402", "1403", "1404", "1405", "1408"}
+
+def inside(rings, lat, lon):
+    """Whether a point is in a basin (each outline is [lat, lon, lat, lon, …])."""
+    odd = False
+    for r in rings:
+        n = len(r) // 2
+        for i in range(n):
+            a, b, c, d = r[2 * i], r[2 * i + 1], r[2 * i - 2], r[2 * i - 1]
+            if (a > lat) != (c > lat) and lon < (d - b) * (lat - a) / (c - a) + b: odd = not odd
+    return odd
 
 # ---------------------------------------------------------------- areas
 
@@ -468,7 +745,7 @@ class Area:
             "normals": {k: self.normals[k] for k in keys if k in self.normals},
             "series": {k: pack({d: v for d, v in self.series.get(k, {}).items() if d >= cut}) for k in keys}}))
         write(self.folder / "now.json", encode({"schema": SCHEMA, "area": self.id, "built": now, "series": {
-            k: pack_ticks(self.ticks[k], 900 if k.startswith("usgs:") else 3600) for k in keys if self.ticks.get(k)}}))
+            k: pack_ticks(self.ticks[k], 900 if k.startswith(("usgs:", "co:")) else 3600) for k in keys if self.ticks.get(k)}}))
 
 class Run:
     def __init__(self):
@@ -503,7 +780,7 @@ class Run:
             self.fetched += 1
         def rivers():
             for metric, code in (("flow", "00060"), ("temp", "00010")):
-                l = [s["sourceID"] for s in a.stations if s["kind"] == "gauge" and f"{s['id']}|{metric}" in a.keys and need(f"{s['id']}|{metric}")]
+                l = [s["sourceID"] for s in a.stations if s["kind"] == "gauge" and not s.get("provider") and f"{s['id']}|{metric}" in a.keys and need(f"{s['id']}|{metric}")]
                 size = max(1, 25000 // (today - start + 1))
                 for i in range(0, len(l), size):
                     got, failed = usgs_each("daily", l[i:i + size], code, f"{ymd(start)}/{ymd(today)}", statistic_id="00003")
@@ -523,13 +800,32 @@ class Run:
                 if m and max(m) > max(p, default=0): a.monthly.add(k); p = {**p, **m}
                 else: a.monthly.discard(k)
                 keep(k, p)
-        snow = [s for s in a.stations if s["kind"] == "snotel" and any(need(k) for k in keys_of(s))]
-        lakes = [s for s in a.stations if s["kind"] == "reservoir" and need(f"{s['id']}|storage")]
+        # The states' stations. After the first time, a refresh only goes back a year or so.
+        def back(l): return start if any(k not in a.complete for s in l for k in keys_of(s)) else max(start, today - 400)
+        def state_snow(l):
+            got = cdec_snow_daily([s["sourceID"] for s in l], back(l), today)
+            for s in l:
+                for m in METRICS["snotel"]: keep(f"{s['id']}|{m}", got.get(s["sourceID"], {}).get(m, {}))
+        def state_lakes(l):
+            got = cdec_storage([s["sourceID"] for s in l], back(l), today)
+            for s in l: keep(f"{s['id']}|storage", got.get(s["sourceID"], {}))
+        def state_rivers(l):
+            for i in range(0, len(l), 8):
+                part = l[i:i + 8]
+                try: got = dwr_daily([s["sourceID"] for s in part], back(part), today, today, DWR_SPARE)
+                except Exception as e: self.missed({s["sourceID"]: e for s in part}, "flow history"); continue
+                for s in part: keep(f"{s['id']}|flow", got[s["sourceID"]])
+        wanting = lambda kind, who: [s for s in a.stations if s["kind"] == kind and s.get("provider") == who and any(need(k) for k in keys_of(s))]
+        snow, lakes = wanting("snotel", None), wanting("reservoir", "awdb")
+        ca_snow, ca_lakes, co = wanting("snotel", "cdec"), wanting("reservoir", "cdec"), wanting("gauge", "dwr")
         jobs = {}
         with cf.ThreadPoolExecutor(4) as pool:
             jobs[pool.submit(rivers)] = "river history"
             for i in range(0, len(snow), 6): jobs[pool.submit(snowpack, snow[i:i + 6])] = "snow history"
             for i in range(0, len(lakes), 8): jobs[pool.submit(storage, lakes[i:i + 8])] = "reservoir history"
+            for i in range(0, len(ca_snow), 5): jobs[pool.submit(state_snow, ca_snow[i:i + 5])] = "California snow history"
+            for i in range(0, len(ca_lakes), 10): jobs[pool.submit(state_lakes, ca_lakes[i:i + 10])] = "California reservoir history"
+            if co: jobs[pool.submit(state_rivers, co)] = "Colorado river history"
             for j in cf.as_completed(jobs):
                 if j.exception(): self.problems.append(f"{jobs[j]} in {a.name} ({j.exception()})")
 
@@ -611,7 +907,45 @@ class Run:
             for s in l:
                 add_days(f"{s['id']}|storage", {**month.get(s["sourceID"], {}), **got.get(s["sourceID"], {}).get("RESC", {})})
 
-        have = [s for s in sites.values() if keys_of(s)[-1] in homes]
+        def ca_snow_now(l):
+            first = max(oldest, min(now - 2 * 86400, min(tick_end(f"{s['id']}|swe") for s in l) - 7200))
+            got = cdec_snow_hourly([s["sourceID"] for s in l], first, now)
+            for s in l:
+                for m, p in got.get(s["sourceID"], {}).items():
+                    k = f"{s['id']}|{m}"
+                    if k not in homes or not p: continue
+                    daily = homes[k][0].series.get(k, {})
+                    if m != "depth": p = line_up(p, daily, homes[k][0].ticks.get(k, {}))
+                    # Go by the daily ones again each time, so a sensor that's fixed comes back.
+                    add_ticks(k, steady(m, p, daily))
+        def ca_snow_daily(l):
+            got = cdec_snow_daily([s["sourceID"] for s in l], since([f"{s['id']}|swe" for s in l]), today)
+            for s in l:
+                for m in METRICS["snotel"]: add_days(f"{s['id']}|{m}", got.get(s["sourceID"], {}).get(m, {}))
+        def ca_lakes_daily(l):
+            got = cdec_storage([s["sourceID"] for s in l], since([f"{s['id']}|storage" for s in l]), today)
+            for s in l: add_days(f"{s['id']}|storage", got.get(s["sourceID"], {}))
+        def ca_snow(l):                 # daily first, so the hourly ones have something to match
+            for i in range(0, len(l), 40):
+                due_now = [s for s in l[i:i + 40] if due(f"{s['id']}|swe")]
+                if due_now: ca_snow_daily(due_now)
+                ca_snow_now(l[i:i + 40])
+        def co_rivers(l):
+            keys = {s["sourceID"]: f"{s['id']}|flow" for s in l}
+            gap = [i for i, k in keys.items() if tick_end(k) < now - 3 * 3600 and max(homes[k][0].series.get(k) or [0]) >= today - 3]
+            for i in range(0, len(gap), 40):
+                for id, p in dwr_hours(gap[i:i + 40], max(oldest, min(tick_end(keys[x]) for x in gap[i:i + 40]) - 3600), now, today).items(): add_ticks(keys[id], p)
+            for x in dwr("telemetrystations/telemetrystation", today, parameter="DISCHRG", pageSize=5000, fields="abbrev,measDateTime,measValue,flagA,flagB"):
+                t, v = local_time(x.get("measDateTime")), cfs(x)
+                if x.get("abbrev") in keys and t is not None and v is not None: add_ticks(keys[x["abbrev"]], {round(t / 900) * 900: v})
+            late = [i for i, k in keys.items() if due(k)]
+            for i in range(0, len(late), 40):
+                part = late[i:i + 40]
+                for id, p in dwr_daily(part, since([keys[x] for x in part]), today, today).items(): add_days(keys[id], p)
+
+        every = [s for s in sites.values() if keys_of(s)[0] in homes]
+        have = [s for s in every if s.get("provider") not in ("cdec", "dwr") and keys_of(s)[-1] in homes]
+        state = lambda kind, who: [s for s in every if s["kind"] == kind and s.get("provider") == who and all(k in homes for k in keys_of(s))]
         snow = sorted((s for s in have if s["kind"] == "snotel"), key=lambda s: tick_end(f"{s['id']}|swe"))
         snow_due = [s for s in snow if due(f"{s['id']}|swe")]
         lakes = [s for s in have if s["kind"] == "reservoir" and due(f"{s['id']}|storage")]
@@ -621,6 +955,9 @@ class Run:
             for i in range(0, len(snow), 20): jobs[pool.submit(snow_now, snow[i:i + 20])] = "latest snow readings"
             for i in range(0, len(snow_due), 40): jobs[pool.submit(snow_daily, snow_due[i:i + 40])] = "daily snow readings"
             for i in range(0, len(lakes), 40): jobs[pool.submit(lakes_daily, lakes[i:i + 40])] = "reservoirs"
+            if l := state("snotel", "cdec"): jobs[pool.submit(ca_snow, l)] = "California snow"
+            if l := [s for s in state("reservoir", "cdec") if due(f"{s['id']}|storage")]: jobs[pool.submit(ca_lakes_daily, l)] = "California reservoirs"
+            if l := state("gauge", "dwr"): jobs[pool.submit(co_rivers, l)] = "Colorado rivers"
             for j in cf.as_completed(jobs):
                 if j.exception(): self.problems.append(f"{jobs[j]} ({j.exception()})")
 
@@ -632,6 +969,7 @@ def overview(areas, now):
     for a in areas:
         for s in a.stations:
             k = f"{s['id']}|{METRICS[s['kind']][0]}"
+            if s["kind"] == "snotel" and not a.series.get(k): k = f"{s['id']}|swe"      # many California sites have no depth sensor
             if s["id"] in seen or k not in a.complete: continue
             seen.add(s["id"])
             p, day, value, pct = a.series.get(k) or {}, None, None, None
@@ -681,9 +1019,16 @@ def simplify(pts, tolerance=0.0006):
         if far > tolerance ** 2: keep.add(at); stack += [(a, at), (at, b)]
     return [pts[i] for i in sorted(keep)]
 
-def channel(site, mode, km):
+def channel(site, mode, km, at=None):
     """The river below (DM) or above (UM) a gauge, as [[channel id, points]] running downstream."""
-    data = get_json(f"{NLDI}nwissite/USGS-{site}/navigation/{mode}/flowlines?distance={km}&f=json", tries=3)
+    where = f"nwissite/USGS-{site}"
+    if ":" in site:                     # a state gauge: find the channel at its location
+        near = get_json(f"{NLDI}comid/position?" + urllib.parse.urlencode({"coords": f"POINT({at[1]} {at[0]})", "f": "json"}), tries=3)
+        f = (near.get("features") or [None])[0]
+        line = [[c[1], c[0]] for c in ((f or {}).get("geometry") or {}).get("coordinates") or []]
+        if len(line) < 2 or nearest_on(at, line)[0] > .6: return []
+        where = f"comid/{f['properties']['comid']}"
+    data = get_json(f"{NLDI}{where}/navigation/{mode}/flowlines?distance={km}&f=json", tries=3)
     pieces = []
     for f in data.get("features") or []:
         g, props = f.get("geometry") or {}, f.get("properties") or {}
@@ -707,10 +1052,10 @@ class Rivers:
         self.gauges = {}                # number → (area, position)
         for a in areas:
             for s in a.stations:
-                if s["kind"] == "gauge": self.gauges.setdefault(s["sourceID"], (a, [s["location"]["lat"], s["location"]["lon"]]))
+                if s["kind"] == "gauge": self.gauges.setdefault(s["id"] if s.get("provider") else s["sourceID"], (a, [s["location"]["lat"], s["location"]["lon"]]))
         self.flow = {}
         for g, (a, _) in self.gauges.items():
-            n = [x for x in a.normals.get(f"usgs:{g}|flow") or [] if x is not None]
+            n = [x for x in a.normals.get(f"{g if ':' in g else 'usgs:' + g}|flow") or [] if x is not None]
             self.flow[g] = sum(n) / len(n) if n else 0
 
     def path(self, g, mode): return self.paths[self.gauges[g][0].id].get(f"{g}|{mode}")
@@ -721,7 +1066,7 @@ class Rivers:
         with cf.ThreadPoolExecutor(4) as pool:
             for i in range(0, len(jobs), 40):
                 if time.time() > until or fails >= 8: break
-                part = {pool.submit(channel, g, m, DOWN_KM if m == "DM" else UP_KM): (g, m) for g, m in jobs[i:i + 40]}
+                part = {pool.submit(channel, g, m, DOWN_KM if m == "DM" else UP_KM, self.gauges[g][1]): (g, m) for g, m in jobs[i:i + 40]}
                 for j in cf.as_completed(part):
                     g, m = part[j]
                     a = self.gauges[g][0].id
@@ -829,10 +1174,11 @@ def rivers(areas, until):
     for id, l in r.lines().items(): write(OUT / "v1" / id / "rivers.json", encode({"schema": SCHEMA, "area": id, "lines": l}))
     return left
 
-def outlines(areas):
-    """Basin shapes from the USGS Watershed Boundary Dataset. They don't change, so they're fetched once."""
+def outlines(names):
+    """Basin shapes from the USGS Watershed Boundary Dataset. They don't change, so they're fetched once.
+    `names` is {basin: name}. Returns {basin: outlines}."""
     have = {b["id"]: b for b in (read(OUT / "v1" / "basins.json") or {}).get("basins", [])}
-    want = [a.id for a in areas if a.id.isdigit() and a.id not in have]
+    want = [b for b in names if b not in have]
     for i in range(0, len(want), 8):
         q = {"where": "huc4 IN (%s)" % ",".join(f"'{b}'" for b in want[i:i + 8]), "outFields": "huc4", "returnGeometry": "true",
              "maxAllowableOffset": "0.02", "geometryPrecision": "3", "outSR": "4326", "f": "geojson"}
@@ -843,8 +1189,8 @@ def outlines(areas):
             polys = [g["coordinates"]] if g.get("type") == "Polygon" else g.get("coordinates") or []
             rings = [[c for x, y in p[0] for c in (y, x)] for p in polys if p and len(p[0]) > 8]
             if rings: have[f["properties"]["huc4"]] = {"id": f["properties"]["huc4"], "rings": rings}
-    names = {a.id: a.name for a in areas}
     write(OUT / "v1" / "basins.json", encode({"schema": SCHEMA, "basins": [{**b, "name": names[k]} for k, b in sorted(have.items()) if k in names]}))
+    return {k: b["rings"] for k, b in have.items()}
 
 # ---------------------------------------------------------------- everything
 
@@ -860,6 +1206,7 @@ def plan(only, today, now, problems):
         if id not in saved and (r := read(OUT / "v1" / id / "recent.json")): saved[id] = {"found": 0, "stations": r["stations"]}
     before = {id: {"count": len(x["stations"]), "stations": x["stations"]} for id, x in saved.items()}
     want = lambda id: not only or id in only
+    shapes = outlines(basins)
     stale = lambda id: now - (saved.get(id) or {}).get("found", 0) > LIST_DAYS * 86400 or (id in basins and saved[id].get("version") != LIST_VERSION)
     for id, c in fixed.items():
         if want(id) and stale(id):
@@ -869,7 +1216,10 @@ def plan(only, today, now, problems):
     if look:
         print(f"Looking up stations in {len(look)} river basin{'s' if len(look) > 1 else ''}…")
         try:
-            for b, l in find_basins(look, today).items(): saved[b] = {"found": now, "version": LIST_VERSION, "stations": l}
+            n = len(problems)
+            lists = find_basins(look, today, shapes, saved, problems)
+            found = now if len(problems) == n else now - (LIST_DAYS - .25) * 86400      # try again in a few hours
+            for b, l in lists.items(): saved[b] = {"found": found, "version": LIST_VERSION, "stations": l}
         except Exception as e: problems.append(f"station lists ({e})")
     # A list that suddenly loses most of its stations is an agency having trouble, not real closures.
     for id, was in before.items():
@@ -932,20 +1282,23 @@ def once(args):
 
     # New areas first, then ones due for a refresh. Stop when time or the USGS allowance runs out.
     todo = [a for level in (2, 1) for a in areas if run.wants_history(a) == level and (not only or a.id in only)]
+    todo.sort(key=lambda a: a.id != "1301")     # all its rivers come from Colorado, so it gets first go at Colorado's daily allowance
     # The newest readings come first, so building up history never holds them back.
     ready = [a for a in areas if a.wy == run.wy and a.complete]
     if ready: run.latest(ready)
-    added = []
+    added, before = [], {a.id: set(a.complete) for a in ready}
     for a in todo:
         if usgs_full or usgs_down or time.time() - t0 > args.minutes * 60: break
         print(f"{a.name}: getting {HISTORY_YEARS} years for {len(a.stations)} stations…", flush=True)
         run.history(a)
         a.save(run.now, run.today)      # so an interrupted run keeps what it has
-        if a not in ready and a.complete: added.append(a)
+        if set(a.complete) - before.get(a.id, set()): added.append(a)       # new here, or has new stations
     if added: run.latest(added)
-    ready += added
+    ready += [a for a in added if a not in ready]
 
     if usgs_down: print(f"USGS wasn't answering, so {len(run.put_off)} gauges were left for the next run.")
+    elif run.put_off and not usgs_full:
+        print(f"Colorado has a daily limit and we're close to it, so {len(run.put_off)} of its gauges were left for tomorrow.")
     elif run.put_off:
         print(f"USGS has a limit on requests per hour and we reached it. {len(run.put_off)} gauges were left for the next run."
               + ("" if usgs_headers() else "\nA free key raises the limit: https://api.waterdata.usgs.gov/signup"))
@@ -954,7 +1307,6 @@ def once(args):
 
     for a in ready: a.save(run.now, run.today)
     rows = overview(ready, run.now)
-    outlines(ready)
     left_rivers = rivers(ready, max(t0 + args.minutes * 60, time.time() + 240))
     write(OUT / "v1" / "index.json", encode({"schema": SCHEMA, "areas": [
         {"id": a.id, "name": a.name, "built": run.now, "stations": len(a.stations),

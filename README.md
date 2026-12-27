@@ -61,6 +61,13 @@ The app would then also contact GitHub for data, and GitHub can see the internet
 - `regions/west.json` lists the river basins of the West. Their stations are found automatically and looked up again every week.
 - `areas/upper-snake.json` is the area the app shows today, with a hand-picked list of gauges.
 
+- `states/california.json` is California's list of snow sensors and reservoirs. It's made the first time the helper runs; delete it to have it looked up again.
+
+California and Colorado run many of their own stations, so the helper also asks them directly:
+
+- **California** (Department of Water Resources, CDEC): snow sensors and reservoirs that SNOTEL and Reclamation don't list. Its daily snow numbers are read as the day begins, so they're moved back a day to match SNOTEL. Its hourly numbers aren't corrected the way its daily ones are, so they're shifted to match.
+- **Colorado** (Division of Water Resources): river gauges that USGS doesn't list. Daily flows come from the state's published record. Readings it marks as ice or shut down for the season are left out, as USGS does with its own. The state allows 600,000 rows a day; the helper stops at 480,000 and carries on the next day, so the first build takes a few days to get every gauge's history.
+
 Gauges are included if they're on a natural stream, still working, and have at least 10 years of record, since "percent of normal" means little with less.
 
 ## Where national data can come from
